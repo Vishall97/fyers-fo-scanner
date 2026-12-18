@@ -1,22 +1,16 @@
 {
   "name": "fyers-fo-scanner",
-  "main": "worker.js",
+  "main": "src/worker.js",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   "keep_vars": true,
   "observability": {
     "enabled": true
   },
-  "build": {
-    "command": "node -e \"const fs=require('fs');fs.mkdirSync('public/icons',{recursive:true});for(const f of ['index.html','app.js','styles.css','sw.js','manifest.webmanifest']){if(fs.existsSync(f))fs.copyFileSync(f,'public/'+f);}for(const f of ['icon-192.png','icon-512.png','icon-maskable-512.png','apple-touch-icon.png']){if(fs.existsSync(f))fs.copyFileSync(f,'public/icons/'+f);}console.log('Prepared public/ and public/icons/ from root files');\""
-  },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": [
-      "/api/*",
-      "/auth/*"
-    ]
+    "run_worker_first": ["/api/*", "/auth/*"]
   },
   "kv_namespaces": [
     {
