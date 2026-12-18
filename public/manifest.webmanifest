@@ -1,0 +1,44 @@
+{
+  "name": "F&O 4-Slot Desk — Fyers V3 Scanner",
+  "short_name": "F&O Desk",
+  "description": "218-Stock NSE F&O Options Buying Scanner with 6-Layer Logic, 4-Slot Cap & 3:05 PM Carry-Forward Gatekeeper.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "categories": ["finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "4-Slot Active Board",
+      "short_name": "4-Slot",
+      "url": "/?tab=active"
+    },
+    {
+      "name": "Run Live Scan",
+      "short_name": "Scan Now",
+      "url": "/?action=scan"
+    }
+  ]
+}

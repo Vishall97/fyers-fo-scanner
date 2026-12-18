@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="F&O Desk" />
+  <title>F&O 4-Slot Desk · Fyers V3 PWA</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="offlineBanner" class="banner banner-amber hidden">
+    <span><strong>Offline Snapshot:</strong> Showing last cached 4-slot state. Reconnect to refresh live quotes.</span>
+  </div>
+  <div id="installBanner" class="banner banner-blue hidden">
+    <span id="installText">Install <strong>F&O Desk</strong> as an app for full-screen mobile trading.</span>
+    <div style="display:flex;gap:6px;">
+      <button id="btnInstallPwa" class="btn btn-sm btn-primary">Install App</button>
+      <button id="btnDismissInstall" class="btn btn-sm">Dismiss</button>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <div class="brand-mark">4S</div>
+        <div>
+          <h1>F&O 4-Slot Execution Desk</h1>
+          <small id="subStatus">Loading 218-stock Cloudflare state…</small>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="authBadge" class="pill pill-amber">Checking Auth</span>
+        <button id="btnScanNow" class="btn btn-primary btn-sm">Scan 218 Now</button>
+        <button id="btnToggleConfig" class="btn btn-sm">Config &amp; Auth</button>
+      </div>
+    </div>
+  </header>
+
+  <section id="configPanel" class="config-panel hidden">
+    <div class="config-grid">
+      <div class="card">
+        <h3>1. Fyers V3 Daily OAuth (All Devices)</h3>
+        <p style="margin:0 0 8px;font-size:12px;color:var(--muted);">
+          Save App ID &amp; Secret once (or via Cloudflare Secrets), then tap <strong>Get Auth Code</strong> each morning after 6:30 AM IST.
+        </p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
+          <div class="field" style="margin-bottom:0;">
+            <label>Fyers App ID</label>
+            <input type="text" id="inpAppId" placeholder="SPXXXXE7-100" autocomplete="off" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>Secret Key</label>
+            <input type="password" id="inpAppSecret" placeholder="••••••••••" autocomplete="off" />
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+          <button id="btnSaveCreds" class="btn btn-sm">Save Keys to KV</button>
+          <a href="/auth/login" class="btn btn-primary btn-sm" style="text-decoration:none;">Get Auth Code (Login to Fyers)</a>
+          <button id="btnCopyRedirect" class="btn btn-sm">Copy Redirect URI</button>
+          <button id="btnLogout" class="btn btn-sm">Clear Token</button>
+        </div>
+        <div id="authDetails" class="mono" style="font-size:11px;color:var(--muted);margin-bottom:8px;"></div>
+        <details style="font-size:11.5px;color:var(--muted);">
+          <summary style="cursor:pointer;font-weight:600;">Manual Redirect URL / Auth Code Fallback</summary>
+          <div style="display:flex;gap:6px;margin-top:6px;">
+            <input type="text" id="inpManualCode" placeholder="Paste redirected URL or auth_code" style="flex:1;padding:6px 8px;border:1px solid var(--border);border-radius:7px;font-size:12px;" />
+            <button id="btnExchangeManual" class="btn btn-sm">Exchange</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>2. NSE EOD &amp; 218-Stock Master</h3>
+        <p style="margin:0 0 8px;font-size:12px;color:var(--muted);">
+          Daily ATR(14), EMA(20/50), HV(20), and RVOL auto-compute from Fyers Daily History. Optionally upload NSE MWPL / Delivery CSV for exact Ban % &amp; Event buffer.
+        </p>
+        <div class="field">
+          <input type="file" id="eodFileInput" accept=".csv,.json,.txt" />
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnUploadEod" class="btn btn-sm">Upload NSE EOD</button>
+          <button id="btnSyncMaster" class="btn btn-sm">Sync NSE_FO.csv (0 Quota)</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>3. Capital &amp; 6-Layer Guardrails</h3>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;">
+          <div class="field">
+            <label>Capital (₹)</label>
+            <input type="number" id="inpCapital" step="25000" min="25000" />
+          </div>
+          <div class="field">
+            <label>Max Risk / Trade (%)</label>
+            <input type="number" id="inpRiskPct" step="0.25" min="0.25" max="10" />
+          </div>
+          <div class="field">
+            <label>Max Portfolio Heat (%)</label>
+            <input type="number" id="inpHeatPct" step="0.5" min="1" max="20" />
+          </div>
+          <div class="field">
+            <label>Mode</label>
+            <select id="inpMode">
+              <option value="AUTO">Auto (Live when Auth)</option>
+              <option value="DEMO">Demo Preview</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Trending / Choppy Min Score</label>
+            <div style="display:flex;gap:4px;">
+              <input type="number" id="inpMinScoreTrend" min="50" max="95" title="Trending Min Score" />
+              <input type="number" id="inpMinScoreChop" min="60" max="95" title="Choppy Min Score" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Max ATR % / Spread %</label>
+            <div style="display:flex;gap:4px;">
+              <input type="number" id="inpMaxAtr" min="40" max="100" title="Max ATR Consumed %" />
+              <input type="number" id="inpMaxSpread" step="0.05" min="0.25" max="3" title="Max Bid-Ask Spread %" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Max IVP (%)</label>
+            <input type="number" id="inpMaxIvp" min="35" max="95" />
+          </div>
+          <div class="field">
+            <label>Min R:R Ratio</label>
+            <input type="number" id="inpMinRR" step="0.1" min="1.2" max="4" />
+          </div>
+        </div>
+        <button id="btnSaveSettings" class="btn btn-emerald btn-sm">Save to Cloudflare KV</button>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <section class="ribbon" id="regimeRibbon"></section>
+
+    <section class="funnel-bar">
+      <div class="funnel-steps" id="funnelSteps"></div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span id="stalePill" class="pill hidden">Stale</span>
+        <span id="quotaPill" class="pill">API: 0 / 5,000</span>
+        <span id="modePill" class="pill pill-blue">DEMO</span>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="active">4-Slot Active Board (<span id="cntActive">0</span>/4)</button>
+      <button class="tab" data-tab="runnerUps">Runner-Ups (<span id="cntRunner">0</span>)</button>
+      <button class="tab" data-tab="rejected">Rejected Audit (<span id="cntRejected">0</span>)</button>
+      <button class="tab" data-tab="universe">218 F&amp;O Master</button>
+    </nav>
+
+    <section id="panelActive" class="table-wrap"></section>
+    <section id="panelRunnerUps" class="table-wrap hidden"></section>
+    <section id="panelRejected" class="table-wrap hidden"></section>
+    <section id="panelUniverse" class="table-wrap hidden"></section>
+  </main>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden">
+    <aside class="drawer" id="drawerContent"></aside>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "fyers-fo-scanner",
+  "version": "3.0.1",
+  "private": true,
+  "description": "Flat-root Cloudflare Workers + PWA 218-Stock NSE F&O 4-Slot Scanner (Fyers V3 Standard)",
+  "scripts": {
+    "build": "node -e \"const fs=require('fs');fs.mkdirSync('public/icons',{recursive:true});for(const f of ['index.html','app.js','styles.css','sw.js','manifest.webmanifest']){if(fs.existsSync(f))fs.copyFileSync(f,'public/'+f);}for(const f of ['icon-192.png','icon-512.png','icon-maskable-512.png','apple-touch-icon.png']){if(fs.existsSync(f))fs.copyFileSync(f,'public/icons/'+f);}console.log('Prepared public/ and public/icons/ from root files');\"",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.45.0"
+  }
+}
