@@ -1,5 +1,5 @@
 /**
- * F&O 4-Slot Execution Desk — Cloudflare Worker Backend v3.0.0 (Principal Engineer QC Build)
+ * F&O 4-Slot Execution Desk — Cloudflare Worker Backend v3.1.0 (Math & Systems Audit Build)
  * Option A: Pure Cloudflare Workers + Static Assets + KV + Cron
  * Tuned for Fyers API v3 Standard Plan (5 req/s, 50 req/min, 5,000 req/day)
  *
@@ -18,9 +18,24 @@ const STANDARD_LIMITS = {
   MAX_PER_MINUTE: 42,
   MAX_PER_DAY: 4650,
   MAX_PASS2_FINALISTS: 6,
-  MAX_HIST_FETCH_PER_SCAN: 3,
+  MAX_HIST_FETCH_PER_SCAN: 6,
   FETCH_TIMEOUT_MS: 10000
 };
+
+// Official NSE Equity / F&O Weekday Trading Holidays (Dec 2026 – Dec 2027)
+const NSE_TRADING_HOLIDAYS = new Set([
+  '2026-12-25', // Christmas
+  '2027-01-26', // Republic Day
+  '2027-03-10', // Id-Ul-Fitr (Ramadan Eid)
+  '2027-03-22', // Holi
+  '2027-03-26', // Good Friday
+  '2027-04-14', // Dr. Baba Saheb Ambedkar Jayanti
+  '2027-04-15', // Shri Ram Navami
+  '2027-04-19', // Shri Mahavir Jayanti
+  '2027-05-17', // Bakri Eid
+  '2027-06-16', // Moharram
+  '2027-10-29'  // Diwali-Laxmi Pujan (Muhurat Trading only)
+]);
 
 // Warm isolate memory cache for today's completed-candle daily indicators & next-month expiry epoch
 const ISOLATE_CACHE = {
@@ -109,8 +124,7 @@ function roundTick(price, tick = 0.05) {
   const n = Number(price);
   if (!Number.isFinite(n)) return 0;
   const step = Number(tick) > 0 ? Number(tick) : 0.05;
-  const inv = Math.round(1 / step);
-  return Number((Math.round(n * inv) / inv).toFixed(2));
+  return Number((Math.round(n / step) * step).toFixed(2));
 }
 
 function getIstParts(date = new Date()) {
@@ -150,11 +164,13 @@ function dateOffsetYmd(istDateStr, deltaDays) {
 
 function getSessionWindow(ist = getIstParts()) {
   const m = ist.minsOfDay;
-  if (!ist.isWeekday) return { id: 'WEEKEND', label: 'Weekend Closed', allowNewEntries: false, rvolMin: 1.5, cadenceMin: 0 };
+  if (!ist.isWeekday || NSE_TRADING_HOLIDAYS.has(ist.istDate)) {
+    return { id: 'WEEKEND', label: 'Market Holiday / Weekend', allowNewEntries: false, rvolMin: 1.5, cadenceMin: 0 };
+  }
   if (m < 9 * 60 + 15) return { id: 'PRE_MARKET', label: 'Pre-Market Sync', allowNewEntries: false, rvolMin: 1.5, cadenceMin: 0 };
   if (m < 9 * 60 + 25) return { id: 'OPEN_STABILIZE', label: 'Opening Stabilization (9:15–9:25 · Observe Only)', allowNewEntries: false, rvolMin: 1.6, cadenceMin: 2 };
   if (m < 11 * 60 + 15) return { id: 'PRIME_1', label: 'Prime Momentum Window 1 (9:25–11:15)', allowNewEntries: true, rvolMin: 1.4, cadenceMin: 2 };
-  if (m < 13 * 60 + 30) return { id: 'MIDDAY', label: 'Midday Caution (11:15–1:30 · RVOL ≥ 1.8x)', allowNewEntries: true, rvolMin: 1.8, cadenceMin: 4 };
+  if (m < 13 * 60 + 30) return { id: 'MIDDAY', label: 'Midday Caution (11:15–1:30 · RVOL ≥ 1.35x)', allowNewEntries: true, rvolMin: 1.35, cadenceMin: 4 };
   if (m < 14 * 60 + 55) return { id: 'PRIME_2', label: 'Prime Swing Window 2 (1:30–2:55)', allowNewEntries: true, rvolMin: 1.4, cadenceMin: 2 };
   if (m <= 15 * 60 + 28) return { id: 'CARRY_AUDIT', label: '3:05 PM Carry-Forward Audit (No New Intraday)', allowNewEntries: false, rvolMin: 1.5, cadenceMin: 4 };
   return { id: 'AFTER_HOURS', label: 'Market Closed', allowNewEntries: false, rvolMin: 1.5, cadenceMin: 0 };
@@ -162,10 +178,12 @@ function getSessionWindow(ist = getIstParts()) {
 
 /**
  * Piecewise U-shaped NSE intraday cumulative volume curve (9:15 = 555m to 15:30 = 930m).
- * Prevents division-by-zero or artificial RVOL spikes in the opening minutes.
+ * Returns 1.0 outside regular hours so pre-market/after-hours manual scans against full-day volume
+ * never artificially inflate RVOL or projected turnover by 20x.
  */
 function expectedSessionVolumeFraction(minsOfDay) {
-  const elapsed = Math.max(0, Math.min(375, minsOfDay - 555));
+  if (minsOfDay < 555 || minsOfDay >= 930) return 1.0;
+  const elapsed = minsOfDay - 555;
   if (elapsed <= 30) return 0.05 + (elapsed / 30) * 0.14;          // 9:15..9:45  -> 5%..19%
   if (elapsed <= 120) return 0.19 + ((elapsed - 30) / 90) * 0.27;  // 9:45..11:15 -> 19%..46%
   if (elapsed <= 255) return 0.46 + ((elapsed - 120) / 135) * 0.22;// 11:15..13:30 -> 46%..68%
@@ -201,7 +219,10 @@ function tradingDaysBetween(nowMs, expirySec) {
   let days = 0;
   while (cur <= end) {
     const dow = cur.getUTCDay();
-    if (dow >= 1 && dow <= 5) days++;
+    if (dow >= 1 && dow <= 5) {
+      const ymd = `${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}-${String(cur.getUTCDate()).padStart(2, '0')}`;
+      if (!NSE_TRADING_HOLIDAYS.has(ymd)) days++;
+    }
     cur.setUTCDate(cur.getUTCDate() + 1);
   }
   return days;
@@ -214,7 +235,6 @@ function parseExpiryToEpochSec(raw) {
     const n = Number(trimmed);
     return n > 1e12 ? Math.floor(n / 1000) : n;
   }
-  // Handle DD-MM-YYYY format returned in expiryData[].date
   const dmy = /^(\d{2})-(\d{2})-(\d{4})$/.exec(trimmed);
   if (dmy) {
     return Math.floor(Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), 10, 0, 0) / 1000);
@@ -327,7 +347,7 @@ async function loadQuotaSession(env) {
     ? {
         istDate,
         dayCount: Number(raw.dayCount || 0),
-        minuteEpoch: raw.minuteEpoch === nowMin ? nowMin : nowMin,
+        minuteEpoch: nowMin,
         minuteCount: raw.minuteEpoch === nowMin ? Number(raw.minuteCount || 0) : 0
       }
     : { istDate, dayCount: 0, minuteEpoch: nowMin, minuteCount: 0 };
@@ -335,6 +355,11 @@ async function loadQuotaSession(env) {
   let dirty = false;
 
   return {
+    remainingInMinute() {
+      const curMin = Math.floor(Date.now() / 60000);
+      const used = state.minuteEpoch === curMin ? state.minuteCount : 0;
+      return Math.max(0, STANDARD_LIMITS.MAX_PER_MINUTE - used);
+    },
     checkAndReserve() {
       const curMin = Math.floor(Date.now() / 60000);
       if (state.minuteEpoch !== curMin) {
@@ -430,7 +455,6 @@ async function fyersDataGet(env, appId, authToken, quotaSession, path, query = {
 
 /**
  * Official Fyers V3 GET /data/quotes (max 50 comma-separated symbols per request).
- * URLSearchParams encodes '&' (e.g. NSE:M&M-EQ, NSE:M&MFIN-EQ) cleanly as %26 in 1 single call.
  */
 async function fetchQuotesBatched(env, appId, token, quotaSession, symbols) {
   const unique = [...new Set(symbols.filter(Boolean))];
@@ -479,7 +503,7 @@ async function fetchFuturesDepth(env, appId, token, quotaSession, futSymbol) {
 
 /**
  * Compute real Daily Wilder ATR(14), EMA(20), EMA(50), Annualized HV(20), ADV(20), PDH/PDL, 10D Swing High/Low
- * strictly from COMPLETED daily candles prior to todayIstDate (never polluted by today's partial candle).
+ * strictly from COMPLETED daily candles prior to todayIstDate.
  */
 function computeIndicatorsFromDailyCandles(candles, todayIstDate) {
   if (!Array.isArray(candles) || candles.length < 15) return null;
@@ -652,7 +676,6 @@ async function syncSymbolMaster(env) {
   frontExpiries.sort((a, b) => a - b);
   nextExpiries.sort((a, b) => a - b);
 
-  // Use median expiry across stocks so a single corporate-action outlier never skews global DTE
   const medianFront = frontExpiries.length ? frontExpiries[Math.floor(frontExpiries.length / 2)] : null;
   const medianNext = nextExpiries.length ? nextExpiries[Math.floor(nextExpiries.length / 2)] : null;
 
@@ -751,7 +774,7 @@ function classifyRegime(niftyQ, vixQ, advCount, decCount, settings) {
   const vixChp = Number(vixQ?.chp || 0);
   const niftyChp = Number(niftyQ?.chp || 0);
   const niftyLp = Number(niftyQ?.lp || 0);
-  const niftyAtp = Number(niftyQ?.atp || niftyLp);
+  const niftyAtp = Number(niftyQ?.atp || 0);
   const adRatio = decCount > 0 ? advCount / decCount : advCount;
 
   if (vix > 20 || vixChp > 8) {
@@ -775,8 +798,10 @@ function classifyRegime(niftyQ, vixQ, advCount, decCount, settings) {
     };
   }
 
+  // Index quotes often omit `atp`, so also detect clear trend days via breadth + % move
   const trending =
-    (Math.abs(niftyChp) >= 0.45 && (adRatio >= 1.65 || adRatio <= 0.6)) ||
+    Math.abs(niftyChp) >= 0.75 ||
+    (Math.abs(niftyChp) >= 0.40 && (adRatio >= 1.55 || adRatio <= 0.65)) ||
     (niftyLp > 0 && niftyAtp > 0 && Math.abs((niftyLp - niftyAtp) / niftyAtp) * 100 >= 0.25);
 
   if (trending) {
@@ -900,7 +925,6 @@ function evaluateCarryForwardGate(pos, spotQ, optLtp, eod, ist, fallbackDte, set
 // -------------------- 6-Layer Live 2-Pass Scanner Engine --------------------
 
 async function runLiveFullScan(env, appId, token, settings) {
-  // Prevent concurrent Cron + Manual "Scan Now" collisions (>5 req/s protection)
   if (ISOLATE_CACHE.scanInFlight) {
     const cached = await env.SCANNER_KV.get('scan:latest', 'json');
     if (cached) return cached;
@@ -911,14 +935,27 @@ async function runLiveFullScan(env, appId, token, settings) {
     if (cached) return cached;
   }
 
+  const quotaSession = await loadQuotaSession(env);
+
+  // Guard against Cron + Manual scan collisions inside the same 60s window
+  const remMin = quotaSession.remainingInMinute();
+  if (remMin < 22) {
+    const secToNextMin = 60 - Math.floor((Date.now() % 60000) / 1000);
+    if (secToNextMin <= 14) {
+      await sleep((secToNextMin + 1) * 1000);
+    } else {
+      throw new Error(`Fyers per-minute quota cooldown (${remMin} calls left this minute). Retry in ~${secToNextMin}s.`);
+    }
+  }
+
   ISOLATE_CACHE.scanInFlight = true;
   await env.SCANNER_KV.put('scan:lock', String(Date.now()), { expirationTtl: 60 });
-  const quotaSession = await loadQuotaSession(env);
 
   try {
     const nowMs = Date.now();
     const ist = getIstParts(new Date(nowMs));
     const session = getSessionWindow(ist);
+    const isLiveMarket = !['WEEKEND', 'PRE_MARKET', 'AFTER_HOURS'].includes(session.id);
 
     if (ISOLATE_CACHE.istDate !== ist.istDate) {
       ISOLATE_CACHE.istDate = ist.istDate;
@@ -932,7 +969,8 @@ async function runLiveFullScan(env, appId, token, settings) {
       master = await syncSymbolMaster(env);
     }
     const frontDte = master.frontExpiry ? tradingDaysBetween(nowMs, master.frontExpiry) : master.dte;
-    const useNextMonth = frontDte <= 7;
+    // Roll to next month only in the final 3 trading days (prevents illiquid early rollover)
+    const useNextMonth = frontDte <= 3;
     const activeDte = useNextMonth && master.nextExpiry
       ? tradingDaysBetween(nowMs, master.nextExpiry)
       : frontDte;
@@ -977,10 +1015,11 @@ async function runLiveFullScan(env, appId, token, settings) {
     const vixQ = macroQuotes['NSE:INDIAVIX-INDEX'] || {};
     const regime = classifyRegime(niftyQ, vixQ, advCount, decCount, settings);
     const scoreCutoff = regime.minScore;
-    const minMovePct = session.id === 'MIDDAY' ? 1.05 : 0.75;
+    const minMovePct = session.id === 'MIDDAY' ? 1.0 : 0.75;
     const volFrac = expectedSessionVolumeFraction(ist.minsOfDay);
 
-    const rejected = [];
+    const pass1Rejected = [];
+    const pass2Rejected = [];
     const pass1Candidates = [];
 
     for (const st of master.stocks) {
@@ -993,7 +1032,6 @@ async function runLiveFullScan(env, appId, token, settings) {
       const cachedInd = ISOLATE_CACHE.dailyIndicators.get(st.symbol) || null;
       const lp = Number(sq.lp);
       const ch = Number(sq.ch || 0);
-      // Accurate prevClose even when prev_close_price is omitted from /data/quotes
       const rawPrev = Number(sq.prev_close_price);
       const prevClose = (Number.isFinite(rawPrev) && rawPrev > 0)
         ? rawPrev
@@ -1017,11 +1055,13 @@ async function runLiveFullScan(env, appId, token, settings) {
       const sectorAlpha = Number((secChp - niftyChp).toFixed(2));
       const stockAlpha = Number((chp - secChp).toFixed(2));
 
-      // Gap-aware ATR consumption (catches large overnight exhaustion gaps as well as intraday spikes)
-      const atr14Est = Number(eod.atr14 || cachedInd?.atr14 || Math.max(lp * 0.022, (high - low) * 1.15));
+      // Pass-1 ATR estimate: never let placeholder self-reject moves > 1.91%; enforce strict ATR in Pass 2
       const intradayRange = Math.max(0.01, high - low);
       const trueRangeToday = Math.max(intradayRange, Math.abs(high - prevClose), Math.abs(low - prevClose));
-      const effectiveRangeUsed = Math.max(intradayRange, 0.65 * trueRangeToday + 0.35 * intradayRange);
+      const effectiveRangeUsed = 0.65 * trueRangeToday + 0.35 * intradayRange;
+
+      const hasRealAtr = Boolean(eod.atr14 || cachedInd?.atr14);
+      const atr14Est = Number(eod.atr14 || cachedInd?.atr14 || Math.max(lp * 0.035, intradayRange * 1.6));
       const atrConsumedPct = Number(((effectiveRangeUsed / Math.max(0.05, atr14Est)) * 100).toFixed(1));
       const vwapStretch = Math.abs(lp - atp) / Math.max(0.05, atr14Est * 0.35);
 
@@ -1031,27 +1071,27 @@ async function runLiveFullScan(env, appId, token, settings) {
       const earningsDays = Number.isFinite(Number(eod.earningsDays)) ? Number(eod.earningsDays) : null;
 
       if (isBan) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `NSE F&O Ban (MWPL ${mwpl ?? '≥95'}%)` });
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `NSE F&O Ban (MWPL ${mwpl ?? '≥95'}%)` });
         continue;
       }
       if (earningsDays !== null && earningsDays <= 4) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Event/Earnings in ${earningsDays}d (≤ 4d buffer)` });
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Event/Earnings in ${earningsDays}d (≤ 4d buffer)` });
         continue;
       }
-      if (atrConsumedPct > settings.maxAtrPct) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `ATR Exhausted (${atrConsumedPct}% > ${settings.maxAtrPct}%)` });
+      if (hasRealAtr && atrConsumedPct > settings.maxAtrPct) {
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Real 14D ATR Exhausted (${atrConsumedPct}% > ${settings.maxAtrPct}%)` });
         continue;
       }
-      if (vwapStretch > 2.2) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Overextended from VWAP (${vwapStretch.toFixed(1)}× intraday ATR)` });
+      if (vwapStretch > (hasRealAtr ? 2.2 : 2.8)) {
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Overextended from VWAP (${vwapStretch.toFixed(1)}× intraday ATR)` });
         continue;
       }
       if (Math.abs(chp) < minMovePct) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Pass 1', reason: `Low directional velocity (${chp >= 0 ? '+' : ''}${chp.toFixed(2)}% < ${minMovePct}%)` });
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Pass 1', reason: `Low directional velocity (${chp >= 0 ? '+' : ''}${chp.toFixed(2)}% < ${minMovePct}%)` });
         continue;
       }
       if ((isCE && lp < atp) || (!isCE && lp > atp)) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Pass 1', reason: isCE ? 'Price below VWAP on Long setup' : 'Price above VWAP on Short setup' });
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Pass 1', reason: isCE ? 'Price below VWAP on Long setup' : 'Price above VWAP on Short setup' });
         continue;
       }
 
@@ -1059,15 +1099,13 @@ async function runLiveFullScan(env, appId, token, settings) {
       const basisPct = Number((((futLp - lp) / lp) * 100).toFixed(2));
       const basisHealthy = basisPct >= -0.6 && basisPct <= 1.25;
 
-      // Price-agnostic Liquidity & Turnover normalization (₹ Crores pro-rated by session curve, NOT raw share count!)
       const projectedFullDaySpotCr = ((lp * vol) / 1e7) / Math.max(0.05, volFrac);
       const futTurnoverCr = ((futLp * Number(fq?.volume || 0)) / 1e7) / Math.max(0.05, volFrac);
       if (projectedFullDaySpotCr < 25 && futTurnoverCr < 35) {
-        rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Thin Underlying Turnover (~₹${projectedFullDaySpotCr.toFixed(0)} Cr est.)` });
+        pass1Rejected.push({ symbol: st.symbol, sector: st.sector, spot: lp, chp: Number(chp.toFixed(2)), stage: 'Layer 1', reason: `Thin Underlying Turnover (~₹${projectedFullDaySpotCr.toFixed(0)} Cr est.)` });
         continue;
       }
 
-      // Pass-1 pre-ranking (refined with real Daily Candles in Pass 2)
       const rangePos = (lp - low) / intradayRange;
       const triggerClean = isCE ? rangePos >= 0.72 : rangePos <= 0.28;
       const secAligned = isCE ? sectorAlpha >= 0 : sectorAlpha <= 0;
@@ -1115,13 +1153,12 @@ async function runLiveFullScan(env, appId, token, settings) {
     pass1Candidates.sort((a, b) => b.preRank - a.preRank);
     const finalists = pass1Candidates.slice(0, STANDARD_LIMITS.MAX_PASS2_FINALISTS);
 
-    // 5A. Pass 2: Real Daily Candles (cached/day) + Option Chain (strikecount=10, greeks=1) + Real Futures OI (/data/depth)
+    // 5A. Pass 2: Real Daily Candles (120d lookback, cached/day) + Option Chain + True Futures OI
     let histFetchesThisScan = 0;
     const prelimAudit = [];
 
     for (const cand of finalists) {
       try {
-        // Fetch & cache real completed Daily Candles (ATR14, EMA20, EMA50, HV20, ADV20, PDH/PDL, 10D High/Low)
         let ind = ISOLATE_CACHE.dailyIndicators.get(cand.symbol) || null;
         if (!ind && histFetchesThisScan < STANDARD_LIMITS.MAX_HIST_FETCH_PER_SCAN) {
           histFetchesThisScan++;
@@ -1131,7 +1168,7 @@ async function runLiveFullScan(env, appId, token, settings) {
               symbol: cand.spotSymbol,
               resolution: 'D',
               date_format: '1',
-              range_from: dateOffsetYmd(ist.istDate, -90),
+              range_from: dateOffsetYmd(ist.istDate, -120),
               range_to: ist.istDate
             });
             ind = computeIndicatorsFromDailyCandles(histData?.candles, ist.istDate);
@@ -1145,27 +1182,28 @@ async function runLiveFullScan(env, appId, token, settings) {
           }
         }
 
-        // Re-verify ATR Exhaustion & RVOL with REAL 14-Day Wilder ATR & 20D ADV when available
-        const atr14 = Number(cand.eod.atr14 || ind?.atr14 || Math.max(cand.spot * 0.022, (cand.high - cand.low) * 1.15));
+        // Enforce REAL 14-Day Wilder ATR exhaustion in Pass 2
         const intradayRange = Math.max(0.01, cand.high - cand.low);
         const trueRangeToday = Math.max(intradayRange, Math.abs(cand.high - cand.prevClose), Math.abs(cand.low - cand.prevClose));
-        const effectiveRangeUsed = Math.max(intradayRange, 0.65 * trueRangeToday + 0.35 * intradayRange);
+        const effectiveRangeUsed = 0.65 * trueRangeToday + 0.35 * intradayRange;
+        const atr14 = Number(cand.eod.atr14 || ind?.atr14 || Math.max(cand.spot * 0.032, intradayRange * 1.4));
         const atrConsumedPct = Number(((effectiveRangeUsed / Math.max(0.05, atr14)) * 100).toFixed(1));
 
-        if (atrConsumedPct > settings.maxAtrPct) {
-          rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 1', reason: `Real 14D ATR Exhausted (${atrConsumedPct}% > ${settings.maxAtrPct}%)` });
+        if ((cand.eod.atr14 || ind?.atr14) && atrConsumedPct > settings.maxAtrPct) {
+          pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · ATR', reason: `Real 14D ATR Exhausted (${atrConsumedPct}% > ${settings.maxAtrPct}%)` });
           continue;
         }
 
         const rvol = ind?.adv20 > 0
           ? Number((cand.volume / Math.max(1, ind.adv20 * volFrac)).toFixed(2))
           : null;
-        if (rvol !== null && rvol < (session.id === 'MIDDAY' ? 1.5 : 1.1)) {
-          rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 2', reason: `Weak Intraday RVOL (${rvol}x vs 20D avg)` });
+        const rvolHardFloor = session.id === 'MIDDAY' ? 1.35 : 0.95;
+        if (isLiveMarket && rvol !== null && rvol < rvolHardFloor) {
+          pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · RVOL', reason: `Weak Intraday RVOL (${rvol}x < ${rvolHardFloor}x)` });
           continue;
         }
 
-        // Fetch Option Chain (strikecount=10 for real OI Wall visibility, single-call roll-week cache!)
+        // Option Chain (strikecount=10, greeks=1)
         await sleep(STANDARD_LIMITS.MIN_DELAY_MS);
         const ocQuery = { symbol: cand.spotSymbol, strikecount: 10, greeks: 1 };
         if (useNextMonth && ISOLATE_CACHE.nextExpiryTimestamp) {
@@ -1173,7 +1211,6 @@ async function runLiveFullScan(env, appId, token, settings) {
         }
         let oc = await fyersDataGet(env, appId, token, quotaSession, '/options-chain-v3', ocQuery);
 
-        // If roll week and nextExpiryTimestamp wasn't cached yet, resolve next monthly expiry once and cache for all symbols
         const expiries = Array.isArray(oc?.data?.expiryData) ? oc.data.expiryData : [];
         let expiryUsed = expiries[0] || null;
         if (useNextMonth) {
@@ -1196,7 +1233,7 @@ async function runLiveFullScan(env, appId, token, settings) {
           expiryUsed = nextEntry || expiryUsed;
         }
 
-        // Fetch TRUE Live Futures OI / pdoi / oipercent via Market Depth API
+        // True Live Futures OI via Market Depth
         await sleep(STANDARD_LIMITS.MIN_DELAY_MS);
         let futDepth = null;
         try {
@@ -1208,11 +1245,10 @@ async function runLiveFullScan(env, appId, token, settings) {
         const chain = oc?.data?.optionsChain || [];
         const legs = chain.filter((c) => c.option_type === cand.direction && Number(c.strike_price) > 0 && Number(c.ltp) > 0);
         if (!legs.length) {
-          rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 4', reason: 'Empty Option Chain legs from Fyers' });
+          pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · Chain', reason: 'Empty Option Chain legs from Fyers' });
           continue;
         }
 
-        // Regime-adaptive Delta band (0.50–0.62 in Trending, 0.55–0.65 in Choppy to protect against Theta)
         const scoredLegs = legs
           .map((l) => {
             const g = l.greeks || l;
@@ -1223,7 +1259,9 @@ async function runLiveFullScan(env, appId, token, settings) {
           })
           .filter((x) => x.absDelta >= 0.38 && x.absDelta <= 0.72);
 
-        const pool = scoredLegs.length ? scoredLegs : legs.map((l) => ({ leg: l, g: l.greeks || l, absDelta: Math.abs(Number((l.greeks || l).delta ?? 0.5)), inIdeal: false, dist: 0.2 }));
+        const pool = scoredLegs.length
+          ? scoredLegs
+          : legs.map((l) => ({ leg: l, g: l.greeks || l, absDelta: Math.abs(Number((l.greeks || l).delta ?? 0.5)), inIdeal: false, dist: 0.2 }));
         pool.sort((a, b) => (Number(b.inIdeal) - Number(a.inIdeal)) || (a.dist - b.dist));
 
         prelimAudit.push({
@@ -1238,7 +1276,7 @@ async function runLiveFullScan(env, appId, token, settings) {
           chosen: pool[0]
         });
       } catch (err) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 API', reason: err.message });
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · API', reason: err.message });
       }
     }
 
@@ -1261,7 +1299,7 @@ async function runLiveFullScan(env, appId, token, settings) {
       optionQuotes = await fetchQuotesBatched(env, appId, token, quotaSession, optionQuoteSymbols);
     }
 
-    // Evaluate Pinned Carry-Forward Positions first (accurate 0-risk handling when trailed to breakeven!)
+    // Evaluate Pinned Carry-Forward Positions
     const pinnedSlots = pinnedPositions.slice(0, 4).map((pos) => {
       const sq = spotQuotes[`NSE:${pos.symbol}-EQ`];
       const oq = optionQuotes[pos.optionSymbol];
@@ -1302,8 +1340,17 @@ async function runLiveFullScan(env, appId, token, settings) {
       const oq = optionQuotes[leg.symbol];
 
       const optLtp = roundTick(oq?.lp || leg.ltp || 0);
-      const bid = roundTick(oq?.bid || optLtp);
-      const ask = roundTick(oq?.ask || optLtp);
+      const rawBid = Number(oq?.bid || 0);
+      const rawAsk = Number(oq?.ask || 0);
+
+      // During live market hours, reject dead order books where bid/ask is 0 instead of faking 0% spread
+      if (isLiveMarket && oq && (rawBid <= 0 || rawAsk <= 0)) {
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · Spread', reason: `Illiquid Option Book (No live Bid/Ask on ${leg.strike_price} ${cand.direction})` });
+        continue;
+      }
+
+      const bid = roundTick(rawBid > 0 ? rawBid : optLtp);
+      const ask = roundTick(rawAsk > 0 ? rawAsk : optLtp);
       const spreadAbs = Number(Math.max(0, ask - bid).toFixed(2));
       const spreadPct = optLtp > 0 ? Number(((spreadAbs / optLtp) * 100).toFixed(2)) : 99;
       const lotSize = useNextMonth ? cand.nextLot : cand.frontLot;
@@ -1316,32 +1363,40 @@ async function runLiveFullScan(env, appId, token, settings) {
       const vega = Number(Number(g.vega ?? 0).toFixed(2));
       const delta = Number(chosen.absDelta.toFixed(2));
 
-      // Hard Gate 3: Bid-Ask Spread & Strike OI Liquidity
-      const spreadTooWide = (spreadAbs > 0.10 && spreadPct > settings.maxSpreadPct) || (optLtp < 200 && spreadAbs > 1.50);
+      // Hard Gate 3: Smooth Bid-Ask Spread & Rollover-Aware Strike OI
+      const effectiveMaxSpreadPct = useNextMonth ? Math.max(settings.maxSpreadPct, 1.25) : settings.maxSpreadPct;
+      const spreadTooWide = spreadAbs > 0.15 && spreadPct > effectiveMaxSpreadPct;
       if (spreadTooWide) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 1', reason: `Wide Bid-Ask Spread (${spreadPct}% / ₹${spreadAbs.toFixed(2)})` });
-        continue;
-      }
-      if (strikeOiLots < 400) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 1', reason: `Thin Strike OI (${strikeOiLots} lots < 400)` });
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · Spread', reason: `Wide Bid-Ask Spread (${spreadPct}% > ${effectiveMaxSpreadPct}% · ₹${spreadAbs.toFixed(2)})` });
         continue;
       }
 
-      // Hard Gate 5: IV Overpricing (uses real 20D HV from daily history when available!)
+      const minStrikeOiLots = useNextMonth ? 100 : 300;
+      if (strikeOiLots < minStrikeOiLots) {
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · OI', reason: `Thin Strike OI (${strikeOiLots} lots < ${minStrikeOiLots})` });
+        continue;
+      }
+
+      // Hard Gate 5: IV Overpricing (honors settings.maxIvp cleanly; neutral fallback when iv === 0)
       const hv20 = Number(cand.eod.hv20 || ind?.hv20 || 0) || null;
       const ivToHv = hv20 && iv > 0 ? Number((iv / hv20).toFixed(2)) : null;
-      const ivp = cand.eod.ivp ?? (
-        ivToHv !== null
-          ? Math.min(96, Math.max(12, Math.round(ivToHv * 50)))
-          : Math.min(90, Math.round((iv / Math.max(10, regime.vix * 1.9)) * 55))
-      );
+      let ivp;
+      if (Number.isFinite(Number(cand.eod.ivp))) {
+        ivp = Number(cand.eod.ivp);
+      } else if (iv <= 0) {
+        ivp = 55; // Missing Greek from feed -> neutral, never fake 0% cheap IV
+      } else if (ivToHv !== null) {
+        ivp = Math.min(96, Math.max(12, Math.round(ivToHv * 48)));
+      } else {
+        ivp = Math.min(90, Math.max(12, Math.round((iv / Math.max(14, regime.vix * 2.3)) * 55)));
+      }
 
-      if (ivp > settings.maxIvp || (ivToHv !== null && ivToHv > 1.38)) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 1', reason: `Overpriced IV (IV ${iv}%${hv20 ? ` vs HV20 ${hv20}%` : ''} · IVP ~${ivp}%)` });
+      if (ivp > settings.maxIvp) {
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · IV', reason: `Overpriced IV (IV ${iv}%${hv20 ? ` vs HV20 ${hv20}%` : ''} · IVP ~${ivp}% > ${settings.maxIvp}%)` });
         continue;
       }
 
-      // True Major OI Wall Detection (requires OI >= 1.5x average ahead strike OI & writers NOT heavily unwinding >5%)
+      // True Concentrated OI Wall Detection (uses prev_oi for accurate unwinding %, picks nearest major wall)
       const chain = oc?.data?.optionsChain || [];
       const aheadSameType = chain.filter((c) =>
         c.option_type === cand.direction &&
@@ -1351,15 +1406,19 @@ async function runLiveFullScan(env, appId, token, settings) {
       const avgAheadOi = aheadSameType.length
         ? aheadSameType.reduce((s, c) => s + Number(c.oi || 0), 0) / aheadSameType.length
         : 0;
+      const maxAheadOi = aheadSameType.length
+        ? Math.max(...aheadSameType.map((c) => Number(c.oi || 0)))
+        : 0;
 
       const blockingWalls = aheadSameType
         .filter((c) => {
           const oi = Number(c.oi || 0);
           const oich = Number(c.oich || 0);
-          const unwindingFast = oi > 0 && (oich / oi) < -0.05;
-          return oi >= avgAheadOi * 1.5 && !unwindingFast;
+          const prevOi = Number(c.prev_oi || Math.max(1, oi - oich));
+          const unwindingFast = prevOi > 0 && (oich / prevOi) < -0.05;
+          return oi >= Math.max(avgAheadOi * 2.0, lotSize * 500) && oi >= maxAheadOi * 0.60 && !unwindingFast;
         })
-        .sort((a, b) => Number(b.oi || 0) - Number(a.oi || 0));
+        .sort((a, b) => Math.abs(Number(a.strike_price) - cand.spot) - Math.abs(Number(b.strike_price) - cand.spot));
 
       const oiWall = blockingWalls[0] || aheadSameType.slice().sort((a, b) => Number(b.oi || 0) - Number(a.oi || 0))[0];
       const wallStrike = oiWall
@@ -1367,7 +1426,7 @@ async function runLiveFullScan(env, appId, token, settings) {
         : roundTick(isCE ? cand.spot + atr14 * 1.8 : cand.spot - atr14 * 1.8);
       const wallDist = Math.abs(wallStrike - cand.spot);
 
-      // Check near-ATM writer unwinding & local ±3-strike OI balance
+      // Near-ATM writer unwinding & local OI balance
       const nearBand = chain.filter((c) => Number(c.strike_price) > 0 && Math.abs(Number(c.strike_price) - cand.spot) <= atr14 * 1.2);
       let nearCallOi = 0, nearPutOi = 0, nearCallChg = 0, nearPutChg = 0;
       for (const c of nearBand) {
@@ -1377,23 +1436,26 @@ async function runLiveFullScan(env, appId, token, settings) {
       const writerUnwinding = isCE ? (nearCallChg < 0 || nearPutChg > nearCallChg) : (nearPutChg < 0 || nearCallChg > nearPutChg);
       const localPcr = nearCallOi > 0 ? Number((nearPutOi / nearCallOi).toFixed(2)) : 1.0;
 
-      // Hard Gate 6: Structural Spot SL, Targets & Minimum R:R Gate
+      // Hard Gate 6: Structural Spot SL, Targets (inversion-safe) & Minimum R:R Gate
       const slDist = Math.min(atr14 * 0.75, Math.max(atr14 * 0.40, Math.abs(cand.spot - cand.atp) * 1.05));
       const spotSl = roundTick(isCE ? cand.spot - slDist : cand.spot + slDist, cand.tickSize);
-      const spotT1 = roundTick(isCE ? cand.spot + slDist * 1.5 : cand.spot - slDist * 1.5, cand.tickSize);
+      const rawT1 = isCE ? cand.spot + slDist * 1.5 : cand.spot - slDist * 1.5;
       const rawT2 = isCE ? cand.spot + slDist * 2.5 : cand.spot - slDist * 2.5;
-      // Only cap T2 by wallStrike if blockingWalls actually found a non-unwinding major wall
       const effectiveCeiling = blockingWalls.length ? wallStrike : rawT2;
       const spotT2 = roundTick(isCE ? Math.min(effectiveCeiling, rawT2) : Math.max(effectiveCeiling, rawT2), cand.tickSize);
-      const rrRatio = Number((Math.abs(spotT2 - cand.spot) / Math.max(0.01, slDist)).toFixed(2));
+      const t2Span = Math.abs(spotT2 - cand.spot);
+      const spotT1 = roundTick(
+        isCE ? Math.min(rawT1, cand.spot + t2Span * 0.65) : Math.max(rawT1, cand.spot - t2Span * 0.65),
+        cand.tickSize
+      );
+      const rrRatio = Number((t2Span / Math.max(0.01, slDist)).toFixed(2));
 
       if (rrRatio < settings.minRR) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 1', reason: `OI Wall @ ₹${wallStrike} blocks target (R:R ${rrRatio}x < ${settings.minRR}x)` });
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · R:R', reason: `OI Wall @ ₹${wallStrike} blocks target (R:R ${rrRatio}x < ${settings.minRR}x)` });
         continue;
       }
 
-      // -------- 5-Pillar 100-Point Conviction Score (Grounded in Real Daily + Chain + Depth Data) --------
-      // Pillar A: Multi-Timeframe Structure (25 pts)
+      // -------- 5-Pillar 100-Point Conviction Score --------
       const ema20 = cand.eod.ema20 ?? ind?.ema20 ?? null;
       const ema50 = cand.eod.ema50 ?? ind?.ema50 ?? null;
       const htfAligned = (ema20 !== null && ema50 !== null)
@@ -1411,14 +1473,12 @@ async function runLiveFullScan(env, appId, token, settings) {
         (brokePdLevel && cand.triggerClean ? 10 : (brokePdLevel || cand.triggerClean) ? 7 : 4) +
         (htfClearanceOk ? 5 : 2);
 
-      // Pillar B: Sector Alpha & Institutional Footprint (20 pts)
       const secAligned = isCE ? cand.sectorAlpha >= 0 : cand.sectorAlpha <= 0;
       const stockLeads = isCE ? cand.stockAlpha >= 0.4 : cand.stockAlpha <= -0.4;
       const deliv = cand.eod.delivery3d ?? null;
       const delivPts = deliv !== null ? (deliv >= 50 ? 5 : deliv >= 38 ? 3 : 1) : (rvol && rvol >= 1.8 ? 4 : 3);
       const scoreB = (secAligned ? 8 : 3) + (stockLeads ? 7 : 3) + delivPts;
 
-      // Pillar C: Volume Velocity (RVOL), True Futures OI & Basis (25 pts)
       const oiClass = classifyFuturesOi(cand.chp, futDepth?.oiPct);
       const rvolPts = rvol !== null
         ? (rvol >= 2.0 ? 10 : rvol >= 1.5 ? 8 : rvol >= 1.2 ? 6 : 4)
@@ -1426,13 +1486,11 @@ async function runLiveFullScan(env, appId, token, settings) {
       const basisPts = cand.basisHealthy ? 5 : 2;
       const scoreC = Math.min(25, rvolPts + oiClass.score + basisPts);
 
-      // Pillar D: Option Chain & OI Wall Dynamics (15 pts)
       const scoreD =
         (wallDist >= atr14 ? 7 : 4) +
         (writerUnwinding ? 5 : 2) +
         ((isCE ? localPcr >= 0.70 : localPcr <= 1.05) ? 3 : 1);
 
-      // Pillar E: Volatility Value & ATR Timing (15 pts)
       const scoreE =
         (ivp < 45 ? 8 : ivp < 60 ? 5 : 2) +
         (atrConsumedPct >= 22 && atrConsumedPct <= 58 ? 7 : 4);
@@ -1440,29 +1498,28 @@ async function runLiveFullScan(env, appId, token, settings) {
       const macroPenalty = (!cand.macroAligned && regime.code === 'TRENDING') ? 8 : 0;
       const totalScore = Math.max(0, Math.min(100, scoreA + scoreB + scoreC + scoreD + scoreE - macroPenalty));
 
-      // -------- Layer 4: Second-Order Delta-Gamma Option SL, Targets & Honest Risk Sizing --------
+      // -------- Layer 4: Second-Order Delta-Gamma Option SL, Targets (No-Arbitrage Bounded) & Sizing --------
       const limitEntry = roundTick(Math.max(ask + 0.05, ask * 1.002));
       const slippage = Math.max(0.10, limitEntry * 0.005);
-      // Long Gamma cushions adverse Spot move: dV ≈ -|Δ|*dS + 0.5*Γ*dS^2 (capped at 35% of linear term)
       const linearDrop = delta * slDist;
       const gammaCushion = Math.min(linearDrop * 0.35, 0.5 * gamma * slDist * slDist);
       const structuralOptSl = roundTick(Math.max(0.05, limitEntry - linearDrop + gammaCushion - slippage));
       const hardCapOptSl = roundTick(Math.max(0.05, limitEntry * 0.72));
 
-      // Honest risk sizing uses TRUE structural loss at Spot SL (never masked by artificial -25% clamp!)
       const estOptSl = structuralOptSl;
       const optSlPct = limitEntry > 0 ? Number((((limitEntry - estOptSl) / limitEntry) * 100).toFixed(1)) : 0;
 
-      // Reject overly fragile/leveraged strikes where a normal Spot SL wipes > 45% of option value
-      if (optSlPct > 45) {
-        rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Layer 4', reason: `Excessive Strike Leverage (-${optSlPct}% option loss at Spot SL)` });
+      if (optSlPct > 52) {
+        pass2Rejected.push({ symbol: cand.symbol, sector: cand.sector, spot: cand.spot, chp: cand.chp, stage: 'Pass 2 · Leverage', reason: `Excessive Strike Leverage (-${optSlPct}% option loss at Spot SL)` });
         continue;
       }
 
       const t1Move = Math.abs(spotT1 - cand.spot);
       const t2Move = Math.abs(spotT2 - cand.spot);
-      const optT1 = roundTick(limitEntry + delta * t1Move + Math.min(delta * t1Move * 0.35, 0.5 * gamma * t1Move * t1Move));
-      const optT2 = roundTick(limitEntry + delta * t2Move + Math.min(delta * t2Move * 0.45, 0.5 * gamma * t2Move * t2Move));
+      const optT1Gain = Math.min(t1Move * 0.95, delta * t1Move + Math.min(delta * t1Move * 0.35, 0.5 * gamma * t1Move * t1Move));
+      const optT2Gain = Math.min(t2Move * 0.95, delta * t2Move + Math.min(delta * t2Move * 0.45, 0.5 * gamma * t2Move * t2Move));
+      const optT1 = roundTick(limitEntry + optT1Gain);
+      const optT2 = roundTick(limitEntry + optT2Gain);
 
       const riskPerLot = Math.round(Math.max(0.05, limitEntry - estOptSl) * lotSize);
       const maxTradeRisk = Math.round(settings.capital * (settings.maxRiskPct / 100) * regime.sizeScale);
@@ -1559,9 +1616,9 @@ async function runLiveFullScan(env, appId, token, settings) {
     const eligibleFresh = audited
       .filter((a) => !usedSymbols.has(a.symbol) && a.totalScore >= scoreCutoff)
       .sort((a, b) => {
-        const scoreA = a.totalScore + (prevFreshMap.has(a.symbol) ? 12 : 0);
-        const scoreB = b.totalScore + (prevFreshMap.has(b.symbol) ? 12 : 0);
-        return scoreB - scoreA;
+        const sA = a.totalScore + (prevFreshMap.has(a.symbol) ? 12 : 0);
+        const sB = b.totalScore + (prevFreshMap.has(b.symbol) ? 12 : 0);
+        return sB - sA;
       });
 
     const selectedFresh = [];
@@ -1599,6 +1656,9 @@ async function runLiveFullScan(env, appId, token, settings) {
       }
     }
 
+    // Prioritize Pass-2 rejections at the top so the Rejected Audit tab never hides finalist failures
+    const prioritizedRejected = [...pass2Rejected, ...pass1Rejected];
+
     const snapshot = {
       scannedAt: new Date().toISOString(),
       istTime: ist.istTime,
@@ -1619,11 +1679,11 @@ async function runLiveFullScan(env, appId, token, settings) {
         activeSlots: pinnedSlots.length + selectedFresh.length,
         pinnedCount: pinnedSlots.length,
         freshCount: selectedFresh.length,
-        rejectedCount: rejected.length
+        rejectedCount: prioritizedRejected.length
       },
       activeSlots: [...pinnedSlots, ...selectedFresh],
       runnerUps,
-      rejected: rejected.slice(0, 120),
+      rejected: prioritizedRejected.slice(0, 120),
       quota: quotaSession.snapshot()
     };
 
@@ -1652,8 +1712,8 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
           optionSymbol: 'NSE:TRENT26DEC6900CE',
           type: 'CE',
           strike: 6900,
-          expiryLabel: '31-12-2026',
-          expiryEpoch: Math.floor(Date.UTC(2026, 11, 31, 10, 0, 0) / 1000),
+          expiryLabel: '29-12-2026',
+          expiryEpoch: Math.floor(Date.UTC(2026, 11, 29, 10, 0, 0) / 1000),
           entrySpot: 6912.0,
           entryOpt: 214.5,
           spotSl: 6815.0,
@@ -1705,8 +1765,8 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
       sectorAlpha: 0.84, stockAlpha: 0.72,
       oiBuildupTag: 'Long Buildup (+6.4% OI)', futOiPct: 6.4, basisPct: 0.34, atr14: 24.5, atrConsumedPct: 48.2,
       mwpl: 31.2, carryAllowed: true, nearBan: false,
-      optionSymbol: 'NSE:ICICIBANK26DEC1340CE', strike: 1340, expiryLabel: '31-12-2026',
-      expiryEpoch: Math.floor(Date.UTC(2026, 11, 31, 10, 0, 0) / 1000), dte, autoRolled: false,
+      optionSymbol: 'NSE:ICICIBANK26DEC1340CE', strike: 1340, expiryLabel: '29-12-2026',
+      expiryEpoch: Math.floor(Date.UTC(2026, 11, 29, 10, 0, 0) / 1000), dte, autoRolled: false,
       lotSize: 700, optLtp: 29.8, bid: 29.7, ask: 29.85, limitEntry: 29.9, spreadAbs: 0.15, spreadPct: 0.50,
       strikeOiLots: 4820, delta: 0.58, gamma: 0.0082, theta: -1.45, vega: 1.92, iv: 19.4, ivp: 36, pcr: 1.12,
       oiWallStrike: 1380, writerUnwinding: true, spotSl: 1334.0, spotT1: 1370.5, spotT2: 1380.0,
@@ -1719,8 +1779,8 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
       sectorAlpha: 1.12, stockAlpha: 0.91,
       oiBuildupTag: 'Long Buildup (+5.1% OI)', futOiPct: 5.1, basisPct: 0.41, atr14: 74.0, atrConsumedPct: 52.0,
       mwpl: 26.8, carryAllowed: true, nearBan: false,
-      optionSymbol: 'NSE:M&M26DEC3100CE', strike: 3100, expiryLabel: '31-12-2026',
-      expiryEpoch: Math.floor(Date.UTC(2026, 11, 31, 10, 0, 0) / 1000), dte, autoRolled: false,
+      optionSymbol: 'NSE:M&M26DEC3100CE', strike: 3100, expiryLabel: '29-12-2026',
+      expiryEpoch: Math.floor(Date.UTC(2026, 11, 29, 10, 0, 0) / 1000), dte, autoRolled: false,
       lotSize: 175, optLtp: 88.4, bid: 88.1, ask: 88.6, limitEntry: 88.8, spreadAbs: 0.50, spreadPct: 0.57,
       strikeOiLots: 2140, delta: 0.56, gamma: 0.0031, theta: -3.65, vega: 4.10, iv: 24.8, ivp: 42, pcr: 1.08,
       oiWallStrike: 3220, writerUnwinding: true, spotSl: 3078.0, spotT1: 3178.0, spotT2: 3218.0,
@@ -1733,8 +1793,8 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
       sectorAlpha: 0.68, stockAlpha: 0.85,
       oiBuildupTag: 'Long Buildup (+4.3% OI)', futOiPct: 4.3, basisPct: 0.28, atr14: 34.0, atrConsumedPct: 51.0,
       mwpl: 29.4, carryAllowed: true, nearBan: false,
-      optionSymbol: 'NSE:SUNPHARMA26DEC1840CE', strike: 1840, expiryLabel: '31-12-2026',
-      expiryEpoch: Math.floor(Date.UTC(2026, 11, 31, 10, 0, 0) / 1000), dte, autoRolled: false,
+      optionSymbol: 'NSE:SUNPHARMA26DEC1840CE', strike: 1840, expiryLabel: '29-12-2026',
+      expiryEpoch: Math.floor(Date.UTC(2026, 11, 29, 10, 0, 0) / 1000), dte, autoRolled: false,
       lotSize: 350, optLtp: 44.2, bid: 44.05, ask: 44.3, limitEntry: 44.4, spreadAbs: 0.25, spreadPct: 0.57,
       strikeOiLots: 1840, delta: 0.55, gamma: 0.0058, theta: -1.85, vega: 2.40, iv: 21.6, ivp: 38, pcr: 1.05,
       oiWallStrike: 1900, writerUnwinding: true, spotSl: 1825.5, spotT1: 1878.0, spotT2: 1899.0,
@@ -1747,8 +1807,8 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
       sectorAlpha: 0.92, stockAlpha: 0.78,
       oiBuildupTag: 'Long Buildup (+5.8% OI)', futOiPct: 5.8, basisPct: 0.36, atr14: 8.6, atrConsumedPct: 49.5,
       mwpl: 41.0, carryAllowed: true, nearBan: false,
-      optionSymbol: 'NSE:BEL26DEC315CE', strike: 315, expiryLabel: '31-12-2026',
-      expiryEpoch: Math.floor(Date.UTC(2026, 11, 31, 10, 0, 0) / 1000), dte, autoRolled: false,
+      optionSymbol: 'NSE:BEL26DEC315CE', strike: 315, expiryLabel: '29-12-2026',
+      expiryEpoch: Math.floor(Date.UTC(2026, 11, 29, 10, 0, 0) / 1000), dte, autoRolled: false,
       lotSize: 2850, optLtp: 11.4, bid: 11.35, ask: 11.4, limitEntry: 11.45, spreadAbs: 0.05, spreadPct: 0.44,
       strikeOiLots: 3420, delta: 0.57, gamma: 0.024, theta: -0.48, vega: 0.42, iv: 31.2, ivp: 44, pcr: 1.02,
       oiWallStrike: 332, writerUnwinding: true, spotSl: 313.2, spotT1: 326.2, spotT2: 331.4,
@@ -1861,10 +1921,10 @@ function buildDemoSnapshot(rawPinnedFromKv, settings, quota) {
       { symbol: 'GRANULES', sector: 'PHARMA', spot: 598.4, chp: 1.4, stage: 'Layer 1', reason: 'NSE F&O Ban (MWPL 98.4% ≥ 95%)' },
       { symbol: 'RBLBANK', sector: 'BANKING', spot: 162.8, chp: 2.3, stage: 'Layer 1', reason: 'NSE F&O Ban (MWPL 96.1% ≥ 95%)' },
       { symbol: 'INFY', sector: 'IT', spot: 1942.0, chp: 1.85, stage: 'Layer 1', reason: 'Event/Earnings in 3d (≤ 4d buffer)' },
-      { symbol: 'DIXON', sector: 'CONSUMER', spot: 17890.0, chp: 4.82, stage: 'Layer 1', reason: 'Real 14D ATR Exhausted (84.2% > 70%)' },
-      { symbol: 'INDUSINDBK', sector: 'BANKING', spot: 984.5, chp: -3.2, stage: 'Layer 1', reason: 'Overpriced IV (IV 49.6% vs HV20 31.2% · IVP 84%)' },
-      { symbol: 'HDFCBANK', sector: 'BANKING', spot: 1812.0, chp: 0.92, stage: 'Layer 1', reason: 'OI Wall @ ₹1820 blocks target (R:R 1.15x < 2.0x)' },
-      { symbol: 'ATGL', sector: 'ENERGY', spot: 718.0, chp: 1.65, stage: 'Layer 1', reason: 'Wide Bid-Ask Spread (1.42% > 0.75%)' }
+      { symbol: 'DIXON', sector: 'CONSUMER', spot: 17890.0, chp: 4.82, stage: 'Pass 2 · ATR', reason: 'Real 14D ATR Exhausted (84.2% > 70%)' },
+      { symbol: 'INDUSINDBK', sector: 'BANKING', spot: 984.5, chp: -3.2, stage: 'Pass 2 · IV', reason: 'Overpriced IV (IV 49.6% vs HV20 31.2% · IVP 84%)' },
+      { symbol: 'HDFCBANK', sector: 'BANKING', spot: 1812.0, chp: 0.92, stage: 'Pass 2 · R:R', reason: 'OI Wall @ ₹1820 blocks target (R:R 1.15x < 2.0x)' },
+      { symbol: 'ATGL', sector: 'ENERGY', spot: 718.0, chp: 1.65, stage: 'Pass 2 · Spread', reason: 'Wide Bid-Ask Spread (1.42% > 0.75%)' }
     ],
     quota
   };
@@ -2192,7 +2252,7 @@ export default {
       (async () => {
         if (!env.SCANNER_KV) return;
         const ist = getIstParts();
-        if (!ist.isWeekday) return;
+        if (!ist.isWeekday || NSE_TRADING_HOLIDAYS.has(ist.istDate)) return;
 
         // 08:25 AM IST (55 2 * * 1-5 UTC): Sync Fyers NSE_FO.csv (~218 F&O stocks, 0 Data API calls)
         if (controller.cron === '55 2 * * 1-5') {
